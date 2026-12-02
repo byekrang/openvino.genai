@@ -1,0 +1,104 @@
+name: diag-whisper-beam-macos
+
+# Temporary: does Whisper beam search fail on macOS arm64 CPU with master GenAI, as it does with PR #5113?
+on:
+  workflow_dispatch:
+  push:
+    branches: [diag/whisper-beam-macos]
+
+permissions:
+  actions: read
+
+jobs:
+  beam:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - genai: master-45790c25
+            genai_run: "46987309452"
+          - genai: pr5113-a82ec561
+            genai_run: "46990807573"
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ secrets.UPSTREAM_ARTIFACTS_TOKEN || github.token }}
+      UPSTREAM: openvinotoolkit/openvino.genai
+      OV_RUN: "46990807573" # OpenVINO 00aa47bb117 (4724), the runtime of both the failing PR run and the master run
+      TOKENIZERS_RUN: "46990807573"
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install upstream CI wheels and export dependencies
+        run: |
+          set -euxo pipefail
+          gh run download "$OV_RUN" -R "$UPSTREAM" -n macos_14_7 -D ov
+          gh run download "${{ matrix.genai_run }}" -R "$UPSTREAM" -n genai_wheels -D genai
+          gh run download "$TOKENIZERS_RUN" -R "$UPSTREAM" -n genai_wheels -D tokenizers
+          grep -E "^ +(version|revision):" ov/manifest.yml | head -2
+          python -m pip install -U pip
+          python -m pip install "torch==2.11.0" "transformers==5.5.4" \
+            "optimum-intel @ git+https://github.com/huggingface/optimum-intel.git@20390257acb98993f99cdd3bf4df1c983eccadef" \
+            "soundfile==0.14.0" pyarrow huggingface_hub numpy openvino-telemetry packaging
+          python -m pip install --force-reinstall --no-deps ov/wheels/openvino-*-4724-cp311-cp311-macosx_11_0_arm64.whl \
+            tokenizers/wheels/openvino_tokenizers-*.whl genai/wheels/openvino_genai-*.whl
+          shasum -a 256 ov/wheels/openvino-*-4724-cp311-cp311-macosx_11_0_arm64.whl tokenizers/wheels/openvino_tokenizers-*.whl genai/wheels/openvino_genai-*.whl
+          rm -rf ov
+          python -m pip list | grep -i -E "openvino|optimum|transformers|torch|numpy"
+
+      - name: Export whisper-tiny and generate
+        run: |
+          python - <<'PY'
+          import io, platform, sys, traceback
+          import numpy as np, openvino, openvino_tokenizers, openvino_genai as ov_genai, pyarrow.parquet as pq, soundfile as sf
+          from huggingface_hub import hf_hub_download, snapshot_download
+          from optimum.intel import OVModelForSpeechSeq2Seq
+          from transformers import AutoProcessor, AutoTokenizer
+
+          print("host", platform.platform(), platform.machine())
+          print("openvino", openvino.get_version(), "| openvino_genai", ov_genai.get_version())
+
+          # Same export as tests/python_tests/utils/asr_utils/qwen3_asr.py::save_model.
+          src = snapshot_download("openai/whisper-tiny", revision="169d4a4341b33bc18d8881c4b69c2e104e1cc0af")
+          out = "whisper-tiny"
+          tokenizer = AutoTokenizer.from_pretrained(src, trust_remote_code=True)
+          ov_tokenizer, ov_detokenizer = openvino_tokenizers.convert_tokenizer(
+              tokenizer, with_detokenizer=True, clean_up_tokenization_spaces=False
+          )
+          openvino.save_model(ov_tokenizer, f"{out}/openvino_tokenizer.xml")
+          openvino.save_model(ov_detokenizer, f"{out}/openvino_detokenizer.xml")
+          tokenizer.save_pretrained(out)
+          model = OVModelForSpeechSeq2Seq.from_pretrained(
+              src, export=True, trust_remote_code=True, compile=False, device="CPU", load_in_8bit=False
+          )
+          model.generation_config.save_pretrained(out)
+          model.config.save_pretrained(out)
+          model.save_pretrained(out)
+          AutoProcessor.from_pretrained(src, trust_remote_code=True).save_pretrained(out)
+
+          # test_asr_pipeline.py sample_from_dataset {"sample_id": 0}: librispeech_asr_dummy clean/validation row 0.
+          parquet = hf_hub_download(
+              "hf-internal-testing/librispeech_asr_dummy", "clean/validation-00000-of-00001.parquet",
+              repo_type="dataset", revision="5be91486e11a2d616f4ec5db8d3fd248585ac07a",
+          )
+          audio, sr = sf.read(io.BytesIO(pq.read_table(parquet, columns=["audio"]).column("audio")[0].as_py()["bytes"]))
+          print("audio", audio.shape, audio.dtype, sr, audio[:3])
+
+          pipe = ov_genai.WhisperPipeline(out, "CPU", ENABLE_MMAP=False)
+          failed = False
+          for name, kwargs in (
+              ("greedy", {}),
+              ("beam_search-timestamps", {"num_beams": 2, "return_timestamps": True}),
+              ("greedy-after-beam", {}),
+          ):
+              try:
+                  result = pipe.generate(audio, **kwargs)
+                  print(f"[OK  ] {name} {kwargs}: {result.texts[0]!r} tokens={result.perf_metrics.get_num_generated_tokens()}")
+              except Exception:
+                  failed = True
+                  print(f"[FAIL] {name} {kwargs}:")
+                  traceback.print_exc(file=sys.stdout)
+          sys.exit(1 if failed else 0)
+          PY
